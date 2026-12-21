@@ -30,6 +30,15 @@ jobs:
           python -m playwright install chromium
           python -m playwright install-deps chromium
 
+      # Reservdata: om en biograf inte går att hämta visas gårdagens visningar.
+      # Varje körning sparar en ny kopia och nästa körning läser den senaste.
+      - name: Hämta och spara reservdata
+        uses: actions/cache@v5
+        with:
+          path: output/scraper_history.json
+          key: scraper-history-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: scraper-history-
+
       - name: Kör skriptet
         env:
           TMDB_API_TOKEN: ${{ secrets.TMDB_API_TOKEN }}
@@ -40,8 +49,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Plocka ut alla [FEL]-rader
-          ERRORS=$(grep '^\[FEL\]' build.log || true)
+          # [FEL] = krasch, [TOMT] = 0 visningar trots att det brukar finnas
+          ERRORS=$(grep -E '^\[(FEL|TOMT)\]' build.log || true)
           if [ -z "$ERRORS" ]; then
             echo "Inga scraper-fel idag."
             exit 0
