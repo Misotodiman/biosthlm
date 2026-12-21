@@ -1,125 +1,166 @@
 from __future__ import annotations
+
 import re
-from datetime import date, timedelta, datetime
+import sys
+import time
+from datetime import date, datetime, timedelta
+from urllib.parse import urljoin, urlparse
 from zoneinfo import ZoneInfo
-from bs4 import BeautifulSoup
-from .common import abs_url, clean_spaces, get_html, parse_hhmm
 
-URL = "https://www.biorio.se/sv/kalender"
+from bs4 import BeautifulSoup, NavigableString, Tag
 
-SV_MONTHS = {
-    "januari": 1, "februari": 2, "mars": 3, "april": 4, "maj": 5, "juni": 6,
-    "juli": 7, "augusti": 8, "september": 9, "oktober": 10, "november": 11, "december": 12,
+from .common import clean_spaces, get_html
+
+# Bio Rios kalendersida visar numera bara EN dag i taget (resten laddas när man
+# klickar i datumväljaren). Varje films egen sida listar däremot alla visningar.
+# Vi läser därför filmlistan och sedan varje filmsida.
+#
+# Koden förlitar sig på bokningslänkar (/boka/123) och datumtext, inte på
+# CSS-klasser, eftersom klasserna byts när sajten byggs om.
+BASE = "https://www.biorio.se"
+URL = f"{BASE}/sv/filmer"
+
+_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "maj": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "okt": 10, "nov": 11, "dec": 12,
 }
+
+# "Imorgon 22 DEC", "Onsdag 23 DEC", "Lördag 2 JAN"
+_DATE_RE = re.compile(
+    r"(?:idag|i\s*dag|imorgon|i\s*morgon|måndag|tisdag|onsdag|torsdag|fredag|lördag|söndag)"
+    r"\s*,?\s*(\d{1,2})\s*\.?\s*(jan|feb|mar|apr|maj|jun|jul|aug|sep|okt|nov|dec)",
+    re.IGNORECASE,
+)
+_TIME_RE = re.compile(r"(?<!\d)(\d{1,2})[:.](\d{2})(?!\d)")
+_BOKA_RE = re.compile(r"/boka/(\d+)")
+_FILM_RE = re.compile(r"^(?:/sv)?/filmer/([^/]+)/?$")
 
 SPECIAL_TAGS = (
     "Barnvagnsbio", "Frukostbio", "Bakisbio", "Hundbio", "Members Only",
-    "Förhandsvisning", "Smygpremiär", "Family Time", "Rendez-Vous",
-    "Med besök", "Slutsåld",
+    "Förhandsvisning", "Smygpremiär", "Family Time", "Rendez-Vous", "Snowtime",
+    "English subtitles", "Med besök", "Slutsåld",
 )
+
+# Alla visningar hämtas en gång per körning och filtreras sedan per dag.
+_cache: list[dict] | None = None
+_error: Exception | None = None
 
 
 def _today() -> date:
     return datetime.now(ZoneInfo("Europe/Stockholm")).date()
 
 
-def _header_to_iso(header_text: str) -> str | None:
-    """Konvertera 'Idag 7 april', 'Imorgon 8 april', 'Torsdag 9 april' → ISO."""
-    text = clean_spaces(header_text).lower()
+def _to_iso(m: re.Match) -> str | None:
     today = _today()
-
-    if text.startswith("idag"):
-        return today.isoformat()
-    if text.startswith("imorgon") or text.startswith("i morgon"):
-        return (today + timedelta(days=1)).isoformat()
-
-    m = re.search(r"(\d{1,2})\s+([a-zåäö]+)", text)
-    if not m:
-        return None
-    day = int(m.group(1))
-    month = SV_MONTHS.get(m.group(2))
-    if not month:
-        return None
-
-    year = today.year
     try:
-        d = date(year, month, day)
+        d = date(today.year, _MONTHS[m.group(2).lower()], int(m.group(1)))
+        if d < today - timedelta(days=30):
+            d = d.replace(year=today.year + 1)
     except ValueError:
         return None
-    if d < today - timedelta(days=30):
-        d = date(year + 1, month, day)
     return d.isoformat()
 
 
-def _parse_item(item_div, target_date: str) -> dict | None:
-    """Tolka en .kalender-showtime-item och returnera en visningsdict."""
-    text = clean_spaces(item_div.get_text(" ", strip=True))
-    # Exempel: "10:00 The Drama Salong 1 · 105 min Barnvagnsbio"
+def _film_urls(html: str) -> list[str]:
+    urls: list[str] = []
+    for a in BeautifulSoup(html, "html.parser").find_all("a", href=True):
+        m = _FILM_RE.match(urlparse(urljoin(BASE, a["href"])).path)
+        if m:
+            url = f"{BASE}/sv/filmer/{m.group(1)}"
+            if url not in urls:
+                urls.append(url)
+    return urls
 
-    hhmm = parse_hhmm(text)
-    if not hhmm:
-        return None
 
-    # Hitta bokningslänken
-    link = item_div.find("a", href=lambda h: h and "/boka/" in h)
-    booking_url = abs_url(URL, link.get("href")) if link else None
+def _parse_film_page(html: str) -> list[dict]:
+    soup = BeautifulSoup(html, "html.parser")
+    for junk in soup(["script", "style", "noscript"]):
+        junk.decompose()
 
-    # Plocka ut salong
-    venue_match = re.search(r"Salong\s*\d+", text)
-    venue = venue_match.group(0) if venue_match else "Salong 1"
-
-    # Plocka ut titel: allt mellan tiden och "Salong N"
-    title = re.sub(r"^\s*\d{1,2}[:.]\d{2}\s*", "", text)
-    if venue_match:
-        title = title[:title.find(venue_match.group(0))].strip()
-    title = title.strip(" ·-")
+    h1 = soup.find("h1")
+    title = clean_spaces(h1.get_text(" ", strip=True)) if h1 else ""
     if not title:
-        return None
+        return []
 
-    # Specialvisningstaggar
-    extras = [tag for tag in SPECIAL_TAGS if tag in text]
-    format_info = ", ".join(extras) if extras else None
+    out: list[dict] = []
+    seen: set[str] = set()
+    before = ""  # all text före den aktuella länken
 
-    return {
-        "title": title,
-        "cinema": "Bio Rio",
-        "start_time": hhmm,
-        "date": target_date,
-        "booking_url": booking_url,
-        "format_info": format_info,
-        "district": "Södermalm",
-        "venue": venue,
-        "source": URL,
-        "category": "film",
-    }
+    for node in (soup.body or soup).descendants:
+        if isinstance(node, NavigableString):
+            before += " " + str(node)
+            continue
+        if not isinstance(node, Tag) or node.name != "a":
+            continue
+        boka = _BOKA_RE.search(node.get("href") or "")
+        if not boka or boka.group(1) in seen:
+            continue
+
+        text = clean_spaces(node.get_text(" ", strip=True))
+        # Datumet står i länken eller i närmast föregående datumrubrik
+        dates = list(_DATE_RE.finditer(clean_spaces(before) + " " + text))
+        hhmm = _TIME_RE.search(text)
+        iso = _to_iso(dates[-1]) if dates else None
+        if not iso or not hhmm:
+            continue
+
+        seen.add(boka.group(1))
+        tags = [t for t in SPECIAL_TAGS if t.lower() in text.lower()]
+        out.append({
+            "title": title,
+            "cinema": "Bio Rio",
+            "start_time": f"{int(hhmm.group(1)):02d}:{hhmm.group(2)}",
+            "date": iso,
+            "booking_url": urljoin(BASE, node["href"]),
+            "format_info": ", ".join(tags) or None,
+            "district": "Södermalm",
+            "venue": None,  # bara en salong
+            "source": URL,
+            "category": "film",
+        })
+    return out
+
+
+def _load_all(timeout: int) -> list[dict]:
+    films = _film_urls(get_html(URL, timeout=timeout))
+    if not films:
+        raise RuntimeError("hittade inga filmer på biorio.se – sajten har troligen byggts om")
+
+    rows: list[dict] = []
+    failed = 0
+    last_error: Exception | None = None
+    for url in films:
+        try:
+            rows.extend(_parse_film_page(get_html(url, timeout=timeout, retries=2)))
+        except Exception as e:
+            failed += 1
+            last_error = e
+        time.sleep(0.2)  # var snäll mot deras server
+
+    if failed:
+        print(f"[VARNING] Bio Rio: {failed} av {len(films)} filmsidor gick inte att läsa "
+              f"({last_error})", file=sys.stderr)
+    if not rows:
+        raise RuntimeError(
+            f"hittade {len(films)} filmer på biorio.se men inga visningar "
+            f"({failed} sidor gick inte att läsa)")
+    return rows
 
 
 def fetch_biorio(target_date: str, timeout: int = 20):
-    html = get_html(URL, timeout=timeout)
-    soup = BeautifulSoup(html, "html.parser")
+    global _cache, _error
+    if _error is not None:
+        raise _error  # sajten är nere: försök inte igen för varje dag
+    if _cache is None:
+        try:
+            _cache = _load_all(timeout)
+        except Exception as e:
+            _error = e
+            raise
 
-    out = []
-    seen = set()
-
-    # Varje dag har en egen .kalender-day-group med en <h2> överst
-    for day_group in soup.select(".kalender-day-group"):
-        h2 = day_group.find(["h2", "h3"])
-        if not h2:
-            continue
-        iso = _header_to_iso(h2.get_text(" ", strip=True))
-        if iso != target_date:
-            continue
-
-        for item in day_group.select(".kalender-showtime-item"):
-            row = _parse_item(item, target_date)
-            if not row:
-                continue
-            key = row.get("booking_url") or (row["title"], row["start_time"])
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(row)
-
-        break  # rätt dag hittad
-
-    return out
+    out, seen = [], set()
+    for r in _cache:
+        if r["date"] == target_date and r["booking_url"] not in seen:
+            seen.add(r["booking_url"])
+            out.append(dict(r))
+    return sorted(out, key=lambda r: r["start_time"])
