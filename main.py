@@ -628,7 +628,7 @@ def render_html(shows: list[Show], dates: list[str], output_path: Path,
 #     ...
 #   }
 #
-# Workflow:n committar tillbaka filen efter varje lyckad körning.
+# Workflow:n sparar filen mellan körningarna med actions/cache.
 
 # Tröskel: hur många visningar krävs för att räkna "0 nu" som silent failure?
 # Lugna veckor (Tellus, Reflexen) kan ha äkta noll-veckor. Detta kalibreras
@@ -641,6 +641,21 @@ SILENT_FAILURE_THRESHOLD = 3
 # genererar falska "0 visningar"-varningar. Den slås på igen automatiskt
 # 1 augusti. Justera SOMMARSTANGT_MANADER om säsongen ändras.
 CINEMATEKET_SOMMARSTANGT_MANADER = {5, 6, 7}
+
+# Perioder (månad, dag) då noll visningar är normalt. Scrapern körs ändå, så
+# visningarna dyker upp av sig själva när nästa program börjar – vi låter bara
+# bli att varna. Hösten 2026 gick 21 augusti–13 december.
+UPPEHALL = {
+    "Cinemateket Stockholm": [
+        ((12, 14), (12, 31)),
+        ((1, 1), (1, 31)),
+        ((8, 1), (8, 25)),
+    ],
+}
+
+
+def har_uppehall(label: str, d: date) -> bool:
+    return any(a <= (d.month, d.day) <= b for a, b in UPPEHALL.get(label, []))
 
 
 def load_scraper_history(path: Path) -> dict:
@@ -744,6 +759,8 @@ def main():
                     f"{label}: nätverksfel för {len(errs)} av {len(dates)} dagar "
                     f"(senaste: {errs[-1]})"
                 )
+        elif har_uppehall(label, today_stockholm()):
+            print(f"[INFO] {label}: programuppehåll, inga visningar just nu")
         else:
             # Inga rader. Tre fall: krasch, silent failure, eller äkta tomt.
             future_prev = [
